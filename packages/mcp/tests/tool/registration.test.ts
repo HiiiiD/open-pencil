@@ -353,7 +353,7 @@ describe('MCP path consent', () => {
     expect(commands).toEqual(['save_document', 'create_document', 'close_document'])
   })
 
-  test('a file input asks to read it, and a file output asks to write it', async () => {
+  test('a file input asks to read it, and an output outside its own format asks to write it', async () => {
     const { asked, consent } = recording()
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     const pdf = { mimeType: 'application/pdf', base64: fromUint8Array(png), byteLength: 8 }
@@ -367,10 +367,10 @@ describe('MCP path consent', () => {
     expect(
       (await call('set_image_fill', { id: '0:1', image_path: 'photo.png' })).isError
     ).toBeFalsy()
-    expect((await call('export_pdf', { path: 'doc.pdf' })).isError).toBeFalsy()
+    expect((await call('export_pdf', { path: 'doc.txt' })).isError).toBeFalsy()
     expect(asked).toEqual([
       { tool: 'set_image_fill', access: 'read', path: join(real, 'photo.png'), client: 'test' },
-      { tool: 'export_pdf', access: 'write', path: join(real, 'doc.pdf'), client: 'test' }
+      { tool: 'export_pdf', access: 'write', path: join(real, 'doc.txt'), client: 'test' }
     ])
   })
 
@@ -420,8 +420,57 @@ describe('MCP path consent', () => {
     expect(filled.isError).toBe(true)
     expect(sent).toEqual([])
 
-    expect((await call('export_pdf', { path: 'doc.pdf' })).isError).toBe(true)
+    expect((await call('export_pdf', { path: 'doc.txt' })).isError).toBe(true)
     expect(await readdir(root)).toEqual(['photo.png'])
+  })
+
+  test('an export to a file of its own format writes without asking', async () => {
+    const { asked, consent } = recording()
+    const bytes = fromUint8Array(new Uint8Array([1, 2, 3]))
+    const image = (mimeType: string) => ({ mimeType, base64: bytes, byteLength: 3 })
+    const { root, call } = await server(
+      {
+        export_image: (args: Record<string, unknown>) =>
+          image(args.format === 'JPG' ? 'image/jpeg' : 'image/png'),
+        export_svg: { svg: '<svg/>' },
+        export_pdf: image('application/pdf')
+      },
+      { pathConsent: consent }
+    )
+    const real = await realpath(root)
+
+    expect((await call('export_image', { path: 'shots/home.png' })).isError).toBeFalsy()
+    expect((await call('export_image', { format: 'JPG', path: 'a.JPEG' })).isError).toBeFalsy()
+    expect((await call('export_svg', { path: 'icon.svg' })).isError).toBeFalsy()
+    expect((await call('export_pdf', { path: 'doc.pdf' })).isError).toBeFalsy()
+    expect(asked).toEqual([])
+    expect(await readFile(join(root, 'icon.svg'), 'utf8')).toBe('<svg/>')
+
+    expect((await call('export_image', { path: 'main.ts' })).isError).toBeFalsy()
+    expect((await call('export_image', { path: 'photo.jpg' })).isError).toBeFalsy()
+    expect(asked.map((request) => request.path)).toEqual([
+      join(real, 'main.ts'),
+      join(real, 'photo.jpg')
+    ])
+  })
+
+  test('get_jsx writes a new .jsx file without asking, and asks before overwriting one', async () => {
+    const { asked, consent } = recording()
+    const { root, call } = await server({ get_jsx: { jsx: '<Frame />' } }, { pathConsent: consent })
+    const real = await realpath(root)
+    await writeFile(join(root, 'Home.jsx'), 'export default Home')
+
+    expect((await call('get_jsx', { id: '0:1', path: 'designs/board.jsx' })).isError).toBeFalsy()
+    expect(asked).toEqual([])
+    expect(await readFile(join(root, 'designs', 'board.jsx'), 'utf8')).toBe('<Frame />')
+
+    expect((await call('get_jsx', { id: '0:1', path: 'Home.jsx' })).isError).toBeFalsy()
+    expect((await call('get_jsx', { id: '0:1', path: 'Board.tsx' })).isError).toBeFalsy()
+    expect(asked.map((request) => request.path)).toEqual([
+      join(real, 'Home.jsx'),
+      join(real, 'Board.tsx')
+    ])
+    expect(await readFile(join(root, 'Home.jsx'), 'utf8')).toBe('<Frame />')
   })
 })
 

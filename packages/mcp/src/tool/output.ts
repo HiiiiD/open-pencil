@@ -1,6 +1,15 @@
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readlink, realpath, type FileHandle } from 'node:fs/promises'
-import { dirname, basename, isAbsolute, join, parse, resolve, sep as osSep } from 'node:path'
+import {
+  dirname,
+  basename,
+  extname,
+  isAbsolute,
+  join,
+  parse,
+  resolve,
+  sep as osSep
+} from 'node:path'
 
 import { compact } from 'es-toolkit/array'
 import { omit } from 'es-toolkit/object'
@@ -272,7 +281,7 @@ export async function writeInsideRoot(
   filePath: string,
   root: string,
   content: string | Uint8Array,
-  { approved = false }: { approved?: boolean } = {}
+  { approved = false, exclusive = false }: { approved?: boolean; exclusive?: boolean } = {}
 ): Promise<{ written: string; byteLength: number }> {
   const { resolved } = await resolveSafePath(filePath, root)
   // The folder is used by its canonical path, so a folder swapped for a link above the file
@@ -290,7 +299,9 @@ export async function writeInsideRoot(
   // there while the person was asked about the file. Windows has no O_NOFOLLOW (it is undefined
   // there), so the file is emptied only once the one opened is the regular file of that name.
   const target = join(parentDir, basename(resolved))
-  const handle = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW)
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW
+  // A file written unasked because it was new must still be new when it is opened.
+  const handle = await open(target, exclusive ? flags | constants.O_EXCL : flags)
   try {
     const [opened, named] = await Promise.all([
       handle.stat({ bigint: true }),
@@ -384,6 +395,42 @@ export async function writeToolOutput(
   if (content == null) return null
   // The file written is the one asked about, even if a link inside the root changes meanwhile.
   const { realPath } = await resolveSafePath(filePath, root)
-  await consent?.(realPath)
-  return ok(await writeInsideRoot(realPath, root, content, { approved: consent !== undefined }))
+  const createsJSX = consent !== undefined && (await createsJSXFile(toolName, realPath))
+  const asks = consent !== undefined && !createsJSX && !writesOwnFormat(toolName, result, realPath)
+  if (asks) await consent(realPath)
+  return ok(
+    await writeInsideRoot(realPath, root, content, { approved: asks, exclusive: createsJSX })
+  )
+}
+
+/** A new `.jsx` file skips the prompt; overwriting one, which may be source, still asks. */
+async function createsJSXFile(toolName: string, path: string): Promise<boolean> {
+  if (toolName !== 'get_jsx' || extname(path).toLowerCase() !== '.jsx') return false
+  try {
+    await lstat(path)
+    return false
+  } catch (e) {
+    if (isMissingPathError(e)) return true
+    throw e
+  }
+}
+
+const EXPORT_EXTENSIONS: Partial<Record<string, readonly string[]>> = {
+  'image/png': ['.png'],
+  'image/jpeg': ['.jpg', '.jpeg'],
+  'image/webp': ['.webp'],
+  'application/pdf': ['.pdf']
+}
+
+/**
+ * Whether an export writes a file of the format it made, which skips the prompt. A mismatched
+ * extension could overwrite source, so it still asks.
+ */
+function writesOwnFormat(toolName: string, result: Record<string, unknown>, path: string): boolean {
+  const extension = extname(path).toLowerCase()
+  if (toolName === 'export_svg') return extension === '.svg'
+  if (toolName !== 'export_image' && toolName !== 'export_pdf') return false
+  const extensions =
+    typeof result.mimeType === 'string' ? EXPORT_EXTENSIONS[result.mimeType] : undefined
+  return extensions?.includes(extension) ?? false
 }
